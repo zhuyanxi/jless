@@ -3,8 +3,8 @@ use std::fmt::Write;
 use std::iter::Peekable;
 use std::ops::Range;
 
+use rustyline::error::ReadlineError;
 use rustyline::Editor;
-use termion::raw::RawTerminal;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -16,12 +16,13 @@ use crate::options::Opt;
 use crate::search::{MatchRangeIter, SearchState};
 use crate::terminal;
 use crate::terminal::{AnsiTerminal, Terminal};
+use crate::tui::TerminalSession;
 use crate::truncatedstrview::{TruncatedStrSlice, TruncatedStrView};
 use crate::types::TTYDimensions;
 use crate::viewer::{JsonViewer, Mode};
 
 pub struct ScreenWriter {
-    pub stdout: RawTerminal<Box<dyn std::io::Write>>,
+    pub stdout: TerminalSession,
     pub command_editor: Editor<()>,
     pub dimensions: TTYDimensions,
     pub terminal: AnsiTerminal,
@@ -56,7 +57,7 @@ const SPACE_BETWEEN_PATH_AND_FILENAME: isize = 3;
 impl ScreenWriter {
     pub fn init(
         options: &Opt,
-        stdout: RawTerminal<Box<dyn std::io::Write>>,
+        stdout: TerminalSession,
         command_editor: Editor<()>,
         dimensions: TTYDimensions,
     ) -> Self {
@@ -169,16 +170,24 @@ impl ScreenWriter {
     }
 
     pub fn get_command(&mut self, prompt: &str) -> rustyline::Result<String> {
-        write!(self.stdout, "{}", termion::cursor::Show)?;
+        self.stdout.show_cursor().map_err(ReadlineError::Io)?;
         let _ = self.terminal.position_cursor(1, self.dimensions.height);
-        self.terminal.flush_contents(&mut self.stdout)?;
+        self.terminal
+            .flush_contents(&mut self.stdout)
+            .map_err(ReadlineError::Io)?;
+
+        self.stdout.suspend_raw_mode().map_err(ReadlineError::Io)?;
 
         let result = self.command_editor.readline(prompt);
-        write!(self.stdout, "{}", termion::cursor::Hide)?;
+
+        self.stdout.activate_raw_mode().map_err(ReadlineError::Io)?;
+        self.stdout.hide_cursor().map_err(ReadlineError::Io)?;
 
         let _ = self.terminal.position_cursor(1, self.dimensions.height);
         let _ = self.terminal.clear_line();
-        self.terminal.flush_contents(&mut self.stdout)?;
+        self.terminal
+            .flush_contents(&mut self.stdout)
+            .map_err(ReadlineError::Io)?;
 
         result
     }

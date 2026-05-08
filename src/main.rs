@@ -12,11 +12,8 @@ use std::io;
 use std::io::Read;
 use std::path::PathBuf;
 
+use atty::Stream;
 use clap::Parser;
-use termion::cursor::HideCursor;
-use termion::input::MouseTerminal;
-use termion::raw::IntoRawMode;
-use termion::screen::AlternateScreen;
 
 mod app;
 mod flatjson;
@@ -30,6 +27,7 @@ mod options;
 mod screenwriter;
 mod search;
 mod terminal;
+mod tui;
 mod truncatedstrview;
 mod types;
 mod viewer;
@@ -37,6 +35,7 @@ mod yamlparser;
 
 use app::App;
 use options::{DataFormat, Opt};
+use tui::TerminalSession;
 
 fn main() {
     let opt = Opt::parse();
@@ -51,7 +50,7 @@ fn main() {
 
     let data_format = determine_data_format(opt.data_format(), &input_filename);
 
-    if !isatty::stdout_isatty() {
+    if !atty::is(Stream::Stdout) {
         print_pretty_printed_input(input_string, data_format);
         std::process::exit(0);
     }
@@ -62,12 +61,13 @@ fn main() {
     // sure rustyline gets the /dev/tty input.
     input::remap_dev_tty_to_stdin();
 
-    let stdout = Box::new(MouseTerminal::from(HideCursor::from(
-        AlternateScreen::from(io::stdout()),
-    ))) as Box<dyn std::io::Write>;
-    let raw_stdout = stdout.into_raw_mode().unwrap();
+    let mut stdout = TerminalSession::new(Box::new(io::stdout()) as Box<dyn std::io::Write>);
+    if let Err(err) = stdout.enter_interactive_mode() {
+        eprintln!("Unable to initialize terminal: {err}");
+        std::process::exit(1);
+    }
 
-    let mut app = match App::new(&opt, input_string, data_format, input_filename, raw_stdout) {
+    let mut app = match App::new(&opt, input_string, data_format, input_filename, stdout) {
         Ok(jl) => jl,
         Err(err) => {
             eprintln!("{err}");
@@ -102,7 +102,7 @@ fn get_input_and_filename(opt: &Opt) -> io::Result<(String, String)> {
 
     match &opt.input {
         None => {
-            if isatty::stdin_isatty() {
+            if atty::is(Stream::Stdin) {
                 println!("Missing filename (\"jless --help\" for help)");
                 std::process::exit(1);
             }

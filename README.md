@@ -18,7 +18,7 @@ and can be installed as a single standalone binary.
 - Full regex-based search for finding exactly the data you're looking
   for.
 
-`jless` currently supports macOS and Linux. Windows support is planned.
+`jless` supports macOS, Linux, and Windows terminals with ANSI support.
 
 ## Installation
 

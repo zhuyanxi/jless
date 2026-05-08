@@ -14,7 +14,7 @@
 
   F1 :h[elp]       Show this help screen.
 
-  ^z               Suspend jless.
+  ^z               Suspend jless (Unix only).
 
                                     [1mMOVING[0m
 

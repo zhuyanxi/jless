@@ -6,13 +6,11 @@ use std::io::Write;
 use clipboard::{ClipboardContext, ClipboardProvider};
 use rustyline::error::ReadlineError;
 use rustyline::Editor;
-use termion::event::Key;
-use termion::event::MouseButton::{Left, WheelDown, WheelUp};
-use termion::event::MouseEvent::Press;
-use termion::raw::RawTerminal;
-use termion::screen::{ToAlternateScreen, ToMainScreen};
 
 use crate::flatjson;
+use crate::input::Key;
+use crate::input::MouseButton::{Left, WheelDown, WheelUp};
+use crate::input::MouseEvent::Press;
 use crate::input::TuiEvent;
 use crate::input::TuiEvent::{KeyEvent, MouseEvent, WinChEvent};
 use crate::jsonstringunescaper::{safe_unescape_json_string, UnescapeError};
@@ -20,6 +18,7 @@ use crate::lineprinter::JS_IDENTIFIER;
 use crate::options::{DataFormat, Opt};
 use crate::screenwriter::{MessageSeverity, ScreenWriter};
 use crate::search::{JumpDirection, SearchDirection, SearchState};
+use crate::tui::TerminalSession;
 use crate::types::TTYDimensions;
 use crate::viewer::{Action, JsonViewer, Mode};
 
@@ -90,25 +89,28 @@ const HELP: &str = std::include_str!("./jless.help");
 pub const MAX_BUFFER_SIZE: usize = 9;
 const BELL: &str = "\x07";
 
-// https://docs.rs/termion/2.0.1/src/termion/input.rs.html#176-180
-//
-// The termion MouseTerminal sends the following escape codes:
-//
-// ESC [ ? 1000 h
-// ESC [ ? 1002 h
-// ESC [ ? 1015 h
-// ESC [ ? 1006 h
-//
-// https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
-//
-// 1000 enables better mouse support; 1002 enables button-event tracking,
-// then 1015 and 1006 change the format that mouse events are sent in.
-// (It seems like 1006 overrides 1015, but probably some legacy issue somewhere.)
-//
-// When we print stuff to the screen with 'p', we want to allow the user to
-// highlight it with their mouse, so we disable the regular mouse button tracking.
-const DISABLE_MOUSE_BUTTON_TRACKING: &str = "\x1b[?1002l";
-const ENABLE_MOUSE_BUTTON_TRACKING: &str = "\x1b[?1002h";
+fn current_dimensions() -> TTYDimensions {
+    crate::tui::terminal_size()
+        .map(TTYDimensions::from_size)
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn spawn_help_pager() -> io::Result<std::process::Child> {
+    std::process::Command::new("more.com")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::inherit())
+        .spawn()
+}
+
+#[cfg(not(windows))]
+fn spawn_help_pager() -> io::Result<std::process::Child> {
+    std::process::Command::new("less")
+        .arg("-r")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::inherit())
+        .spawn()
+}
 
 impl App {
     pub fn new(
@@ -116,7 +118,7 @@ impl App {
         data: String,
         data_format: DataFormat,
         input_filename: String,
-        stdout: RawTerminal<Box<dyn Write>>,
+        stdout: TerminalSession,
     ) -> Result<App, String> {
         let flatjson = match Self::parse_input(data, data_format) {
             Ok(flatjson) => flatjson,
@@ -148,8 +150,26 @@ impl App {
         }
     }
 
+    #[cfg(unix)]
+    fn handle_suspend_request(&mut self) {
+        let _ = self.screen_writer.stdout.restore_terminal();
+
+        unsafe {
+            libc::kill(0, libc::SIGSTOP);
+        }
+
+        let _ = self.screen_writer.stdout.enter_interactive_mode();
+        self.draw_screen();
+    }
+
+    #[cfg(not(unix))]
+    fn handle_suspend_request(&mut self) {
+        self.set_warning_message("Suspend not supported on this platform".to_string());
+        self.draw_status_bar();
+    }
+
     pub fn run(&mut self, input: Box<dyn Iterator<Item = io::Result<TuiEvent>>>) {
-        let dimensions = TTYDimensions::from_size(termion::terminal_size().unwrap());
+        let dimensions = current_dimensions();
         self.viewer.dimensions = dimensions.without_status_bar();
         self.screen_writer.dimensions = dimensions;
         self.draw_screen();
@@ -169,8 +189,7 @@ impl App {
             // state. (We ignore the actual value of the key they press.)
             if self.input_state == InputState::WaitingForAnyKeyPress {
                 if matches!(event, KeyEvent(_)) {
-                    let _ = write!(self.screen_writer.stdout, "{ToAlternateScreen}");
-                    let _ = write!(self.screen_writer.stdout, "{ENABLE_MOUSE_BUTTON_TRACKING}");
+                    let _ = self.screen_writer.stdout.enter_interactive_mode();
                     self.input_state = InputState::Default;
                     self.draw_screen();
                     self.message = None;
@@ -181,22 +200,7 @@ impl App {
             // If the user hits Ctrl-z, we don't modify state at all, just send SIGSTOP to
             // ourself, then loop around and process the next input.
             if matches!(event, KeyEvent(Key::Ctrl('z'))) {
-                // Restore terminal prior to suspending.
-                let _ = self.screen_writer.stdout.suspend_raw_mode();
-                let _ = write!(self.screen_writer.stdout, "{DISABLE_MOUSE_BUTTON_TRACKING}");
-                let _ = write!(self.screen_writer.stdout, "{ToMainScreen}");
-                let _ = write!(self.screen_writer.stdout, "{}", termion::cursor::Show);
-                let _ = self.screen_writer.stdout.flush();
-                unsafe {
-                    libc::kill(0, libc::SIGSTOP);
-                }
-                // Re-enable all the terminal settings.
-                let _ = write!(self.screen_writer.stdout, "{}", termion::cursor::Hide);
-                let _ = write!(self.screen_writer.stdout, "{ToAlternateScreen}");
-                let _ = write!(self.screen_writer.stdout, "{ENABLE_MOUSE_BUTTON_TRACKING}");
-                let _ = self.screen_writer.stdout.activate_raw_mode();
-                // I'm not exactly sure why we have to do this.
-                self.draw_screen();
+                self.handle_suspend_request();
                 continue;
             }
 
@@ -221,7 +225,7 @@ impl App {
                 // Put this first so the current input state doesn't get reset
                 // when resizing the window.
                 WinChEvent => {
-                    let dimensions = TTYDimensions::from_size(termion::terminal_size().unwrap());
+                    let dimensions = current_dimensions();
                     self.screen_writer.dimensions = dimensions;
                     Some(Action::ResizeViewerDimensions(
                         dimensions.without_status_bar(),
@@ -790,12 +794,12 @@ impl App {
     }
 
     fn show_help(&mut self) {
-        let _ = write!(self.screen_writer.stdout, "{ToMainScreen}");
-        let child = std::process::Command::new("less")
-            .arg("-r")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::inherit())
-            .spawn();
+        let _ = self.screen_writer.stdout.show_cursor();
+        let _ = self.screen_writer.stdout.disable_mouse_capture();
+        let _ = self.screen_writer.stdout.leave_alternate_screen();
+        let _ = self.screen_writer.stdout.suspend_raw_mode();
+
+        let child = spawn_help_pager();
 
         match child {
             Ok(mut child) => {
@@ -806,11 +810,11 @@ impl App {
                 let _ = child.wait();
             }
             Err(err) => {
-                self.set_error_message(format!("Error piping help documentation to less: {err}"));
+                self.set_error_message(format!("Error piping help documentation to pager: {err}"));
             }
         }
 
-        let _ = write!(self.screen_writer.stdout, "{ToAlternateScreen}");
+        let _ = self.screen_writer.stdout.enter_interactive_mode();
     }
 
     fn get_content_target_data(&self, content_target: ContentTarget) -> Result<String, String> {
@@ -922,15 +926,12 @@ impl App {
                 // Exit raw mode so that the terminal interprets newlines as usual.
                 let _ = self.screen_writer.stdout.suspend_raw_mode();
                 // Go to the main screen so that the text will persist after exiting.
-                let _ = write!(self.screen_writer.stdout, "{ToMainScreen}");
-                // Disable mouse button tracking so that the user can use their mouse
-                // to highlight the text.
-                let _ = write!(self.screen_writer.stdout, "{DISABLE_MOUSE_BUTTON_TRACKING}");
+                let _ = self.screen_writer.stdout.disable_mouse_capture();
+                let _ = self.screen_writer.stdout.leave_alternate_screen();
+                let _ = self.screen_writer.stdout.clear_all();
                 let _ = write!(
                     self.screen_writer.stdout,
-                    "{}{}{}\n\nPress any key to continue.",
-                    termion::clear::All,
-                    termion::cursor::Goto(1, 1),
+                    "{}\n\nPress any key to continue.",
                     content
                 );
                 let _ = self.screen_writer.stdout.flush();
